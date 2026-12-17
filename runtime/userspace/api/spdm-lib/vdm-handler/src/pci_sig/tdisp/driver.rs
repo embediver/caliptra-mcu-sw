@@ -39,9 +39,21 @@ pub type TdispDriverResult<T> = Result<T, TdispDriverError>;
 
 /// Platform abstraction used by the TDISP responder.
 ///
-/// The driver owns the TDI state machine of each interface and must reject any
-/// request that is not valid in the interface's current state, for example with
-/// `TDISP_ERROR_INVALID_INTERFACE_STATE`.
+/// The responder owns the TDI state machine of each tracked interface. It rejects
+/// requests that are not legal in the interface's current state with
+/// `TDISP_ERROR_INVALID_INTERFACE_STATE` before calling the driver, and applies a
+/// state transition only after the driver accepts the request by returning `Ok(0)`.
+/// So the driver is called for:
+///
+/// - [`Self::lock_interface`] only in CONFIG_UNLOCKED,
+/// - [`Self::get_device_interface_report_len`] and
+///   [`Self::get_device_interface_report`] only in CONFIG_LOCKED or RUN,
+/// - [`Self::start_interface`] only in CONFIG_LOCKED, after the START_INTERFACE
+///   nonce has been verified,
+/// - [`Self::stop_interface`] only in CONFIG_LOCKED, RUN or ERROR.
+///
+/// The driver may still reject a request, for example because the device cannot
+/// perform it; the responder state is then left unchanged.
 #[allow(async_fn_in_trait)]
 pub trait TdispDriver {
     /// Fills `out` with a START_INTERFACE nonce.
@@ -96,6 +108,12 @@ pub trait TdispDriver {
         Alloc: SpdmPalAlloc;
 
     /// Gets the current device interface state.
+    ///
+    /// Called for GET_DEVICE_INTERFACE_STATE. The responder reports its own TDI
+    /// state; a reported `TdiStatus::Error` moves a CONFIG_LOCKED or RUN interface
+    /// to ERROR, so the device can signal errors it detected on its own. Other
+    /// reported values are ignored, except `TdiStatus::Reserved`, which fails the
+    /// request with `TDISP_ERROR_INVALID_INTERFACE_STATE`.
     async fn get_device_interface_state<Alloc>(
         &self,
         function_id: FunctionId,

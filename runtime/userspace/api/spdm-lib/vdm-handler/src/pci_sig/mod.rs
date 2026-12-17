@@ -131,9 +131,9 @@ mod tests {
 
     use super::*;
     use crate::pci_sig::tdisp::{
-        FunctionId, TdiStatus, TdispCommand, TdispDriver, TdispDriverError, TdispDriverResult,
-        TdispErrorCode, TdispLockInterfaceParam, TdispReqCapabilities, TdispRespCapabilities,
-        TdispResponder, TdispSlot, TdispVersion, MAX_TDISP_INTERFACES, START_INTERFACE_NONCE_SIZE,
+        FunctionId, TdiStatus, TdispCommand, TdispDriver, TdispDriverResult, TdispErrorCode,
+        TdispLockInterfaceParam, TdispReqCapabilities, TdispRespCapabilities, TdispResponder,
+        TdispSlot, TdispVersion, MAX_TDISP_INTERFACES, START_INTERFACE_NONCE_SIZE,
         TDISP_ERROR_INVALID_INTERFACE, TDISP_ERROR_INVALID_INTERFACE_STATE,
         TDISP_ERROR_INVALID_REQUEST, TDISP_VERSION_1_0,
     };
@@ -280,9 +280,12 @@ mod tests {
     struct TestTdispDriver {
         state: Cell<TdiStatus>,
         nonce_counter: Cell<u8>,
+        lock_calls: Cell<u8>,
+        report_calls: Cell<u8>,
         start_calls: Cell<u8>,
+        stop_calls: Cell<u8>,
+        reject_lock: Cell<bool>,
         reject_stop: Cell<bool>,
-        fail_state_query: Cell<bool>,
     }
 
     impl TestTdispDriver {
@@ -290,9 +293,12 @@ mod tests {
             Self {
                 state: Cell::new(TdiStatus::ConfigUnlocked),
                 nonce_counter: Cell::new(0),
+                lock_calls: Cell::new(0),
+                report_calls: Cell::new(0),
                 start_calls: Cell::new(0),
+                stop_calls: Cell::new(0),
+                reject_lock: Cell::new(false),
                 reject_stop: Cell::new(false),
-                fail_state_query: Cell::new(false),
             }
         }
     }
@@ -336,7 +342,8 @@ mod tests {
         where
             Alloc: SpdmPalAlloc,
         {
-            if self.state.get() != TdiStatus::ConfigUnlocked {
+            self.lock_calls.set(self.lock_calls.get() + 1);
+            if self.reject_lock.get() || self.state.get() != TdiStatus::ConfigUnlocked {
                 return Ok(TDISP_ERROR_INVALID_INTERFACE_STATE);
             }
             self.state.set(TdiStatus::ConfigLocked);
@@ -352,6 +359,7 @@ mod tests {
         where
             Alloc: SpdmPalAlloc,
         {
+            self.report_calls.set(self.report_calls.get() + 1);
             *intf_report_len = if self.state.get() == TdiStatus::ConfigUnlocked {
                 0
             } else {
@@ -393,9 +401,6 @@ mod tests {
         where
             Alloc: SpdmPalAlloc,
         {
-            if self.fail_state_query.get() {
-                return Err(TdispDriverError::GetDeviceInterfaceStateFail);
-            }
             *tdi_state = self.state.get();
             Ok(0)
         }
@@ -424,6 +429,7 @@ mod tests {
         where
             Alloc: SpdmPalAlloc,
         {
+            self.stop_calls.set(self.stop_calls.get() + 1);
             if self.reject_stop.get() || self.state.get() == TdiStatus::ConfigUnlocked {
                 return Ok(TDISP_ERROR_INVALID_INTERFACE_STATE);
             }
@@ -581,7 +587,8 @@ mod tests {
         let stop = request(TdispCommand::StopInterfaceRequest as u8, &[]);
         let (response, out) = dispatch(&backend, &stop, 64).expect("TDISP error is framed");
         assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
-        assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE_STATE, 0);
+        assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE, 0);
+        assert_eq!(backend.tdisp.driver().stop_calls.get(), 0);
     }
 
     #[test]
@@ -696,9 +703,10 @@ mod tests {
         assert_inline(response, 1 + TDISP_HEADER_LEN);
         assert_eq!(out[2], TdispCommand::StopInterfaceResponse as u8);
 
+        // The accepted STOP ended tracking of the interface.
         let (response, out) = dispatch(&backend, &stop, 64).expect("TDISP error is framed");
         assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
-        assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE_STATE, 0);
+        assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE, 0);
     }
 
     #[test]
@@ -815,24 +823,6 @@ mod tests {
     }
 
     #[test]
-    fn rejected_stop_keeps_interface_tracked_when_state_query_fails() {
-        let backend = backend();
-        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
-        dispatch(&backend, &get_version, 64).expect("interface initialized");
-
-        backend.tdisp.driver().fail_state_query.set(true);
-        let stop = request(TdispCommand::StopInterfaceRequest as u8, &[]);
-        let (response, out) = dispatch(&backend, &stop, 64).expect("TDISP error is framed");
-        assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
-        assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE_STATE, 0);
-
-        let lock = request(TdispCommand::LockInterface as u8, &[0; 20]);
-        let (response, out) = dispatch(&backend, &lock, 64).expect("LOCK_INTERFACE succeeds");
-        assert_inline(response, 1 + TDISP_HEADER_LEN + 32);
-        assert_eq!(out[2], TdispCommand::LockInterfaceResponse as u8);
-    }
-
-    #[test]
     fn stop_frees_interface_slot_for_reuse() {
         let backend = backend();
         let max = MAX_TDISP_INTERFACES as u32;
@@ -859,7 +849,7 @@ mod tests {
         assert_inline(response, 1 + TDISP_HEADER_LEN + 2);
         assert_eq!(out[2], TdispCommand::TdispVersion as u8);
 
-        // A rejected STOP frees the slot when the driver reports CONFIG_UNLOCKED.
+        // A STOP rejected in CONFIG_UNLOCKED frees the slot without calling the driver.
         let stop = request_for(1, TdispCommand::StopInterfaceRequest as u8, &[]);
         let (response, out) = dispatch(&backend, &stop, 64).expect("TDISP error is framed");
         assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
@@ -881,6 +871,13 @@ mod tests {
         let (response, out) = dispatch(&backend, &stop, 64).expect("TDISP error is framed");
         assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
         assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE_STATE, 0);
+        assert_eq!(backend.tdisp.driver().stop_calls.get(), 0);
+
+        // The CONFIG_UNLOCKED interface is no longer tracked.
+        let lock = request(TdispCommand::LockInterface as u8, &[0; 20]);
+        let (response, out) = dispatch(&backend, &lock, 64).expect("TDISP error is framed");
+        assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
+        assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE, 0);
     }
 
     #[test]
@@ -924,23 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn device_report_rejects_zero_length_request() {
-        let backend = backend();
-        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
-        dispatch(&backend, &get_version, 64).expect("interface initialized");
-
-        let mut report_req = Vec::new();
-        report_req.extend_from_slice(&0u16.to_le_bytes());
-        report_req.extend_from_slice(&0u16.to_le_bytes());
-        let report = request(TdispCommand::GetDeviceInterfaceReport as u8, &report_req);
-        let (response, out) = dispatch(&backend, &report, 64).expect("TDISP error is framed");
-
-        assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
-        assert_tdisp_error(&out, TDISP_ERROR_INVALID_REQUEST, 0);
-    }
-
-    #[test]
-    fn emulated_device_report_before_lock_returns_invalid_request() {
+    fn device_report_before_lock_returns_invalid_interface_state() {
         let backend = backend();
         let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
         dispatch(&backend, &get_version, 64).expect("interface initialized");
@@ -952,7 +933,8 @@ mod tests {
         let (response, out) = dispatch(&backend, &report, 64).expect("TDISP error is framed");
 
         assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
-        assert_tdisp_error(&out, TDISP_ERROR_INVALID_REQUEST, 0);
+        assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE_STATE, 0);
+        assert_eq!(backend.tdisp.driver().report_calls.get(), 0);
     }
 
     #[test]
@@ -975,6 +957,207 @@ mod tests {
         let report = &out[21..41];
         assert_eq!(u32::from_le_bytes(report[12..16].try_into().unwrap()), 0);
         assert_eq!(u32::from_le_bytes(report[16..20].try_into().unwrap()), 0);
+    }
+
+    fn tdi_state<B: SpdmVdmBackend>(backend: &B) -> u8 {
+        let state = request(TdispCommand::GetDeviceInterfaceState as u8, &[]);
+        let (response, out) = dispatch(backend, &state, 64).expect("state succeeds");
+        assert_inline(response, 1 + TDISP_HEADER_LEN + 1);
+        assert_eq!(out[2], TdispCommand::DeviceInterfaceState as u8);
+        out[17]
+    }
+
+    fn lock_and_get_nonce<B: SpdmVdmBackend>(backend: &B) -> [u8; START_INTERFACE_NONCE_SIZE] {
+        let lock = request(TdispCommand::LockInterface as u8, &[0; 20]);
+        let (response, out) = dispatch(backend, &lock, 64).expect("LOCK_INTERFACE succeeds");
+        assert_inline(response, 1 + TDISP_HEADER_LEN + START_INTERFACE_NONCE_SIZE);
+        assert_eq!(out[2], TdispCommand::LockInterfaceResponse as u8);
+        out[17..49].try_into().unwrap()
+    }
+
+    fn report_request() -> Vec<u8> {
+        let mut report_req = Vec::new();
+        report_req.extend_from_slice(&0u16.to_le_bytes());
+        report_req.extend_from_slice(&20u16.to_le_bytes());
+        request(TdispCommand::GetDeviceInterfaceReport as u8, &report_req)
+    }
+
+    fn assert_rejected_state<B: SpdmVdmBackend>(backend: &B, req: &[u8]) {
+        let (response, out) = dispatch(backend, req, 64).expect("TDISP error is framed");
+        assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
+        assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE_STATE, 0);
+    }
+
+    #[test]
+    fn device_interface_state_follows_accepted_transitions() {
+        let backend = backend();
+        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
+        dispatch(&backend, &get_version, 64).expect("interface initialized");
+        assert_eq!(tdi_state(&backend), TdiStatus::ConfigUnlocked as u8);
+
+        let nonce = lock_and_get_nonce(&backend);
+        assert_eq!(tdi_state(&backend), TdiStatus::ConfigLocked as u8);
+
+        let start = request(TdispCommand::StartInterfaceRequest as u8, &nonce);
+        dispatch(&backend, &start, 64).expect("START_INTERFACE succeeds");
+        assert_eq!(tdi_state(&backend), TdiStatus::Run as u8);
+
+        let stop = request(TdispCommand::StopInterfaceRequest as u8, &[]);
+        dispatch(&backend, &stop, 64).expect("STOP_INTERFACE succeeds");
+        assert_eq!(tdi_state(&backend), TdiStatus::ConfigUnlocked as u8);
+    }
+
+    #[test]
+    fn requests_in_config_unlocked_are_checked_before_the_driver() {
+        let backend = backend();
+        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
+        dispatch(&backend, &get_version, 64).expect("interface initialized");
+
+        assert_rejected_state(&backend, &report_request());
+        let start = request(TdispCommand::StartInterfaceRequest as u8, &[0; 32]);
+        assert_rejected_state(&backend, &start);
+
+        let driver = backend.tdisp.driver();
+        assert_eq!(driver.report_calls.get(), 0);
+        assert_eq!(driver.start_calls.get(), 0);
+    }
+
+    #[test]
+    fn requests_in_config_locked_are_checked_before_the_driver() {
+        let backend = backend();
+        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
+        dispatch(&backend, &get_version, 64).expect("interface initialized");
+        lock_and_get_nonce(&backend);
+
+        let lock = request(TdispCommand::LockInterface as u8, &[0; 20]);
+        assert_rejected_state(&backend, &lock);
+
+        let driver = backend.tdisp.driver();
+        assert_eq!(driver.lock_calls.get(), 1);
+        // No new START_INTERFACE nonce is generated for a rejected LOCK.
+        assert_eq!(driver.nonce_counter.get(), 1);
+    }
+
+    #[test]
+    fn requests_in_run_are_checked_before_the_driver() {
+        let backend = backend();
+        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
+        dispatch(&backend, &get_version, 64).expect("interface initialized");
+        let nonce = lock_and_get_nonce(&backend);
+        let start = request(TdispCommand::StartInterfaceRequest as u8, &nonce);
+        dispatch(&backend, &start, 64).expect("START_INTERFACE succeeds");
+
+        let lock = request(TdispCommand::LockInterface as u8, &[0; 20]);
+        assert_rejected_state(&backend, &lock);
+        assert_rejected_state(&backend, &start);
+
+        let driver = backend.tdisp.driver();
+        assert_eq!(driver.lock_calls.get(), 1);
+        assert_eq!(driver.start_calls.get(), 1);
+    }
+
+    #[test]
+    fn driver_rejected_lock_keeps_interface_unlocked() {
+        let backend = backend();
+        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
+        dispatch(&backend, &get_version, 64).expect("interface initialized");
+
+        backend.tdisp.driver().reject_lock.set(true);
+        let lock = request(TdispCommand::LockInterface as u8, &[0; 20]);
+        assert_rejected_state(&backend, &lock);
+        assert_eq!(tdi_state(&backend), TdiStatus::ConfigUnlocked as u8);
+        assert_rejected_state(&backend, &report_request());
+
+        backend.tdisp.driver().reject_lock.set(false);
+        lock_and_get_nonce(&backend);
+        assert_eq!(tdi_state(&backend), TdiStatus::ConfigLocked as u8);
+    }
+
+    #[test]
+    fn driver_rejected_stop_keeps_tdi_state() {
+        let backend = backend();
+        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
+        dispatch(&backend, &get_version, 64).expect("interface initialized");
+        lock_and_get_nonce(&backend);
+
+        backend.tdisp.driver().reject_stop.set(true);
+        let stop = request(TdispCommand::StopInterfaceRequest as u8, &[]);
+        assert_rejected_state(&backend, &stop);
+        assert_eq!(tdi_state(&backend), TdiStatus::ConfigLocked as u8);
+    }
+
+    #[test]
+    fn repeated_get_version_keeps_tdi_state() {
+        let backend = backend();
+        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
+        dispatch(&backend, &get_version, 64).expect("interface initialized");
+        lock_and_get_nonce(&backend);
+
+        dispatch(&backend, &get_version, 64).expect("GET_TDISP_VERSION succeeds again");
+        assert_eq!(tdi_state(&backend), TdiStatus::ConfigLocked as u8);
+        let lock = request(TdispCommand::LockInterface as u8, &[0; 20]);
+        assert_rejected_state(&backend, &lock);
+        assert_eq!(backend.tdisp.driver().lock_calls.get(), 1);
+    }
+
+    #[test]
+    fn device_reported_error_moves_locked_interface_to_error() {
+        let backend = backend();
+        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
+        dispatch(&backend, &get_version, 64).expect("interface initialized");
+        let nonce = lock_and_get_nonce(&backend);
+
+        backend.tdisp.driver().state.set(TdiStatus::Error);
+        assert_eq!(tdi_state(&backend), TdiStatus::Error as u8);
+
+        // The device recovering on its own does not leave ERROR; only STOP does.
+        backend.tdisp.driver().state.set(TdiStatus::ConfigLocked);
+        assert_eq!(tdi_state(&backend), TdiStatus::Error as u8);
+
+        let lock = request(TdispCommand::LockInterface as u8, &[0; 20]);
+        let start = request(TdispCommand::StartInterfaceRequest as u8, &nonce);
+        assert_rejected_state(&backend, &lock);
+        assert_rejected_state(&backend, &start);
+        assert_rejected_state(&backend, &report_request());
+        let driver = backend.tdisp.driver();
+        assert_eq!(driver.lock_calls.get(), 1);
+        assert_eq!(driver.start_calls.get(), 0);
+        assert_eq!(driver.report_calls.get(), 0);
+
+        let stop = request(TdispCommand::StopInterfaceRequest as u8, &[]);
+        let (response, out) = dispatch(&backend, &stop, 64).expect("STOP_INTERFACE succeeds");
+        assert_inline(response, 1 + TDISP_HEADER_LEN);
+        assert_eq!(out[2], TdispCommand::StopInterfaceResponse as u8);
+        assert_eq!(tdi_state(&backend), TdiStatus::ConfigUnlocked as u8);
+    }
+
+    #[test]
+    fn device_reported_error_moves_running_interface_to_error() {
+        let backend = backend();
+        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
+        dispatch(&backend, &get_version, 64).expect("interface initialized");
+        let nonce = lock_and_get_nonce(&backend);
+        let start = request(TdispCommand::StartInterfaceRequest as u8, &nonce);
+        dispatch(&backend, &start, 64).expect("START_INTERFACE succeeds");
+
+        backend.tdisp.driver().state.set(TdiStatus::Error);
+        assert_eq!(tdi_state(&backend), TdiStatus::Error as u8);
+        assert_rejected_state(&backend, &report_request());
+    }
+
+    #[test]
+    fn driver_reported_state_does_not_override_responder_state() {
+        let backend = backend();
+        let get_version = request(TdispCommand::GetTdispVersion as u8, &[]);
+        dispatch(&backend, &get_version, 64).expect("interface initialized");
+
+        // ERROR is only reachable from CONFIG_LOCKED or RUN.
+        backend.tdisp.driver().state.set(TdiStatus::Error);
+        assert_eq!(tdi_state(&backend), TdiStatus::ConfigUnlocked as u8);
+
+        backend.tdisp.driver().state.set(TdiStatus::Run);
+        assert_eq!(tdi_state(&backend), TdiStatus::ConfigUnlocked as u8);
+        assert_rejected_state(&backend, &report_request());
     }
 
     #[test]

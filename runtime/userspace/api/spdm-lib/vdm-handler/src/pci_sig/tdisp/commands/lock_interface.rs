@@ -7,8 +7,8 @@ use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAlloc};
 
 use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder, TdispSlot};
 use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
-    tdisp_error_code, TdispLockInterfaceParam, TdispMessageHeader, START_INTERFACE_NONCE_SIZE,
-    TDISP_ERROR_INSUFFICIENT_ENTROPY, TDISP_ERROR_INVALID_INTERFACE, TDISP_ERROR_UNSPECIFIED,
+    tdisp_error_code, TdispCommand, TdispLockInterfaceParam, TdispMessageHeader,
+    START_INTERFACE_NONCE_SIZE, TDISP_ERROR_INSUFFICIENT_ENTROPY, TDISP_ERROR_UNSPECIFIED,
     TDISP_HEADER_LEN,
 };
 
@@ -24,8 +24,8 @@ where
     S: AsRef<[TdispSlot]>,
     Alloc: SpdmPalAlloc,
 {
-    if tdisp.state.interface_state(req_hdr.interface_id).is_none() {
-        return Ok(TdispHandlerResult::Error(TDISP_ERROR_INVALID_INTERFACE, 0));
+    if let Err(rejected) = tdisp.check_state(req_hdr.interface_id, TdispCommand::LockInterface) {
+        return Ok(rejected);
     }
 
     let nonce = out
@@ -52,8 +52,9 @@ where
         .await
     {
         Ok(0) => {
-            // Only an accepted LOCK replaces the nonce that START_INTERFACE expects.
-            tdisp.state.set_nonce(req_hdr.interface_id, Some(*nonce));
+            // Only an accepted LOCK moves the TDI to CONFIG_LOCKED and replaces
+            // the nonce that START_INTERFACE expects.
+            tdisp.state.lock_accepted(req_hdr.interface_id, *nonce);
             Ok(TdispHandlerResult::Response(START_INTERFACE_NONCE_SIZE))
         }
         Ok(e) => Ok(TdispHandlerResult::Error(tdisp_error_code(e), 0)),

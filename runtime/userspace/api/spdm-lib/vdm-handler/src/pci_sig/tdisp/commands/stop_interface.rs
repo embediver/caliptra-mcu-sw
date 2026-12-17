@@ -6,7 +6,7 @@ use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAlloc};
 
 use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder, TdispSlot};
 use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
-    tdisp_error_code, TdiStatus, TdispMessageHeader, TDISP_ERROR_UNSPECIFIED,
+    tdisp_error_code, TdiStatus, TdispCommand, TdispMessageHeader, TDISP_ERROR_UNSPECIFIED,
 };
 
 pub(crate) async fn handle<D, S, Alloc>(
@@ -19,36 +19,33 @@ where
     S: AsRef<[TdispSlot]>,
     Alloc: SpdmPalAlloc,
 {
-    let result = tdisp
-        .driver
-        .stop_interface(req_hdr.interface_id.function_id, scratch)
-        .await;
-
-    // STOP ends tracking of the interface; the requester sends GET_TDISP_VERSION before
-    // using it again. After a rejected STOP the TDI may still be CONFIG_LOCKED, RUN or
-    // ERROR, so the interface and any pending LOCK nonce stay tracked unless the driver
-    // reports CONFIG_UNLOCKED.
-    let unlocked = match result {
-        Ok(0) => true,
-        _ => {
-            let mut tdi_status = TdiStatus::Reserved;
-            let query = tdisp
-                .driver
-                .get_device_interface_state(
-                    req_hdr.interface_id.function_id,
-                    scratch,
-                    &mut tdi_status,
-                )
-                .await;
-            query == Ok(0) && tdi_status == TdiStatus::ConfigUnlocked
+    if let Err(rejected) =
+        tdisp.check_state(req_hdr.interface_id, TdispCommand::StopInterfaceRequest)
+    {
+        // STOP is not legal in CONFIG_UNLOCKED, but such an interface holds no
+        // protocol state, so stop tracking it to free its slot.
+        if tdisp
+            .state
+            .interface_state(req_hdr.interface_id)
+            .is_some_and(|state| state.tdi_status == TdiStatus::ConfigUnlocked)
+        {
+            tdisp.state.release_interface(req_hdr.interface_id);
         }
-    };
-    if unlocked {
-        tdisp.state.release_interface(req_hdr.interface_id);
+        return Ok(rejected);
     }
 
-    match result {
-        Ok(0) => Ok(TdispHandlerResult::Response(0)),
+    // An accepted STOP returns the TDI to CONFIG_UNLOCKED and ends tracking of the
+    // interface; the requester sends GET_TDISP_VERSION before using it again. A
+    // rejected STOP leaves the TDI state and any pending LOCK nonce unchanged.
+    match tdisp
+        .driver
+        .stop_interface(req_hdr.interface_id.function_id, scratch)
+        .await
+    {
+        Ok(0) => {
+            tdisp.state.release_interface(req_hdr.interface_id);
+            Ok(TdispHandlerResult::Response(0))
+        }
         Ok(e) => Ok(TdispHandlerResult::Error(tdisp_error_code(e), 0)),
         Err(_) => Ok(TdispHandlerResult::Error(TDISP_ERROR_UNSPECIFIED, 0)),
     }

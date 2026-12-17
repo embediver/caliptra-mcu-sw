@@ -5,7 +5,7 @@
 use core::cell::Cell;
 
 use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
-    InterfaceId, START_INTERFACE_NONCE_SIZE,
+    InterfaceId, TdiStatus, START_INTERFACE_NONCE_SIZE,
 };
 
 /// Default maximum number of TDISP interfaces tracked by [`super::TdispResponder::new`].
@@ -67,56 +67,88 @@ where
     }
 
     pub(crate) fn interface_state(&self, interface_id: InterfaceId) -> Option<TdispInterfaceState> {
+        self.slot(interface_id).and_then(|slot| slot.0.get())
+    }
+
+    fn slot(&self, interface_id: InterfaceId) -> Option<&TdispSlot> {
         self.interfaces
             .as_ref()
             .iter()
-            .find_map(|slot| match slot.0.get() {
-                Some(state) if state.interface_id == interface_id => Some(state),
-                _ => None,
-            })
+            .find(|slot| matches!(slot.0.get(), Some(state) if state.interface_id == interface_id))
     }
 
+    /// Applies `f` to the state of a tracked interface. Returns `false` if the
+    /// interface is not tracked.
+    fn update(&self, interface_id: InterfaceId, f: impl FnOnce(&mut TdispInterfaceState)) -> bool {
+        let Some(slot) = self.slot(interface_id) else {
+            return false;
+        };
+        if let Some(mut state) = slot.0.get() {
+            f(&mut state);
+            slot.0.set(Some(state));
+        }
+        true
+    }
+
+    /// Starts tracking an interface, or resets the pending nonce of an already
+    /// tracked one.
+    ///
+    /// A newly tracked interface starts in CONFIG_UNLOCKED: interfaces leave the
+    /// table only once they are back in CONFIG_UNLOCKED. GET_TDISP_VERSION does
+    /// not change the TDI state, so an already tracked interface keeps its state.
     pub(crate) fn init_interface(&self, interface_id: InterfaceId) -> bool {
-        let slots = self.interfaces.as_ref();
-        if let Some(slot) = slots
-            .iter()
-            .find(|slot| matches!(slot.0.get(), Some(state) if state.interface_id == interface_id))
-        {
-            slot.0.set(Some(TdispInterfaceState::new(interface_id)));
+        if self.update(interface_id, |state| state.start_interface_nonce = None) {
             return true;
         }
-        if let Some(slot) = slots.iter().find(|slot| slot.0.get().is_none()) {
+        if let Some(slot) = self
+            .interfaces
+            .as_ref()
+            .iter()
+            .find(|slot| slot.0.get().is_none())
+        {
             slot.0.set(Some(TdispInterfaceState::new(interface_id)));
             return true;
         }
         false
     }
 
-    pub(crate) fn set_nonce(
+    /// Records an accepted LOCK_INTERFACE: CONFIG_UNLOCKED -> CONFIG_LOCKED.
+    pub(crate) fn lock_accepted(
         &self,
         interface_id: InterfaceId,
-        nonce: Option<[u8; START_INTERFACE_NONCE_SIZE]>,
+        nonce: [u8; START_INTERFACE_NONCE_SIZE],
     ) -> bool {
-        if let Some(slot) =
-            self.interfaces.as_ref().iter().find(
-                |slot| matches!(slot.0.get(), Some(state) if state.interface_id == interface_id),
-            )
-        {
-            slot.0.set(Some(TdispInterfaceState {
-                interface_id,
-                start_interface_nonce: nonce,
-            }));
-            return true;
-        }
-        false
+        self.update(interface_id, |state| {
+            state.tdi_status = TdiStatus::ConfigLocked;
+            state.start_interface_nonce = Some(nonce);
+        })
     }
 
+    /// Records an accepted START_INTERFACE: CONFIG_LOCKED -> RUN.
+    pub(crate) fn start_accepted(&self, interface_id: InterfaceId) -> bool {
+        self.update(interface_id, |state| {
+            state.tdi_status = TdiStatus::Run;
+            state.start_interface_nonce = None;
+        })
+    }
+
+    /// Moves a CONFIG_LOCKED or RUN interface to ERROR and drops its pending
+    /// nonce. Returns `true` if the interface transitioned.
+    pub(crate) fn enter_error(&self, interface_id: InterfaceId) -> bool {
+        let mut transitioned = false;
+        self.update(interface_id, |state| {
+            if matches!(state.tdi_status, TdiStatus::ConfigLocked | TdiStatus::Run) {
+                state.tdi_status = TdiStatus::Error;
+                state.start_interface_nonce = None;
+                transitioned = true;
+            }
+        });
+        transitioned
+    }
+
+    /// Stops tracking an interface; it is CONFIG_UNLOCKED from now on.
     pub(crate) fn release_interface(&self, interface_id: InterfaceId) {
-        if let Some(slot) =
-            self.interfaces.as_ref().iter().find(
-                |slot| matches!(slot.0.get(), Some(state) if state.interface_id == interface_id),
-            )
-        {
+        if let Some(slot) = self.slot(interface_id) {
             slot.0.set(None);
         }
     }
@@ -125,6 +157,7 @@ where
 #[derive(Clone, Copy)]
 pub(crate) struct TdispInterfaceState {
     interface_id: InterfaceId,
+    pub(crate) tdi_status: TdiStatus,
     pub(crate) start_interface_nonce: Option<[u8; START_INTERFACE_NONCE_SIZE]>,
 }
 
@@ -132,6 +165,7 @@ impl TdispInterfaceState {
     const fn new(interface_id: InterfaceId) -> Self {
         Self {
             interface_id,
+            tdi_status: TdiStatus::ConfigUnlocked,
             start_interface_nonce: None,
         }
     }

@@ -7,9 +7,9 @@ use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAlloc};
 
 use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder, TdispSlot};
 use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
-    tdisp_error_code, DeviceInterfaceReportReq, TdispMessageHeader,
-    DEVICE_INTERFACE_REPORT_RSP_HDR_LEN, TDISP_ERROR_INVALID_INTERFACE,
-    TDISP_ERROR_INVALID_REQUEST, TDISP_ERROR_UNSPECIFIED, TDISP_HEADER_LEN,
+    tdisp_error_code, DeviceInterfaceReportReq, TdispCommand, TdispMessageHeader,
+    DEVICE_INTERFACE_REPORT_RSP_HDR_LEN, TDISP_ERROR_INVALID_REQUEST, TDISP_ERROR_UNSPECIFIED,
+    TDISP_HEADER_LEN,
 };
 
 pub(crate) async fn handle<D, S, Alloc>(
@@ -24,8 +24,10 @@ where
     S: AsRef<[TdispSlot]>,
     Alloc: SpdmPalAlloc,
 {
-    if tdisp.state.interface_state(req_hdr.interface_id).is_none() {
-        return Ok(TdispHandlerResult::Error(TDISP_ERROR_INVALID_INTERFACE, 0));
+    if let Err(rejected) =
+        tdisp.check_state(req_hdr.interface_id, TdispCommand::GetDeviceInterfaceReport)
+    {
+        return Ok(rejected);
     }
     let req = DeviceInterfaceReportReq::decode(req_payload)?;
 

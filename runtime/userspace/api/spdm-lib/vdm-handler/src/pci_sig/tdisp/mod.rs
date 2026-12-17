@@ -204,6 +204,54 @@ where
     }
 }
 
+impl<D, S> TdispResponder<D, S>
+where
+    S: AsRef<[TdispSlot]>,
+{
+    /// Checks that `interface_id` is tracked and that its TDI state allows
+    /// `command`, before the request reaches the driver.
+    ///
+    /// Returns the interface state, or the TDISP error to send: INVALID_INTERFACE
+    /// for an untracked interface, INVALID_INTERFACE_STATE if `command` is not
+    /// legal in the current TDI state.
+    pub(crate) fn check_state(
+        &self,
+        interface_id: InterfaceId,
+        command: TdispCommand,
+    ) -> Result<state::TdispInterfaceState, TdispHandlerResult> {
+        let Some(state) = self.state.interface_state(interface_id) else {
+            return Err(TdispHandlerResult::Error(TDISP_ERROR_INVALID_INTERFACE, 0));
+        };
+        match legal_states(command) {
+            Some(legal) if !legal.contains(&state.tdi_status) => Err(TdispHandlerResult::Error(
+                TDISP_ERROR_INVALID_INTERFACE_STATE,
+                0,
+            )),
+            _ => Ok(state),
+        }
+    }
+}
+
+/// TDI states in which a TDISP request is legal, or `None` if the request is
+/// legal in every state.
+///
+/// The responder rejects a request received in any other state with
+/// INVALID_INTERFACE_STATE without calling the driver.
+pub(crate) const fn legal_states(command: TdispCommand) -> Option<&'static [TdiStatus]> {
+    match command {
+        TdispCommand::LockInterface => Some(&[TdiStatus::ConfigUnlocked]),
+        TdispCommand::GetDeviceInterfaceReport => Some(&[TdiStatus::ConfigLocked, TdiStatus::Run]),
+        TdispCommand::StartInterfaceRequest => Some(&[TdiStatus::ConfigLocked]),
+        TdispCommand::StopInterfaceRequest => {
+            Some(&[TdiStatus::ConfigLocked, TdiStatus::Run, TdiStatus::Error])
+        }
+        TdispCommand::BindP2PStreamRequest
+        | TdispCommand::UnbindP2PStreamRequest
+        | TdispCommand::SetMmioAttributeRequest => Some(&[TdiStatus::Run]),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum TdispHandlerResult {
     Response(usize),

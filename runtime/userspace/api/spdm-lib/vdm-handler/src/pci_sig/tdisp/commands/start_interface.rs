@@ -6,8 +6,8 @@ use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAlloc};
 
 use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder, TdispSlot};
 use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
-    ct_eq, tdisp_error_code, TdispMessageHeader, TDISP_ERROR_INVALID_INTERFACE,
-    TDISP_ERROR_INVALID_INTERFACE_STATE, TDISP_ERROR_UNSPECIFIED,
+    ct_eq, tdisp_error_code, TdispCommand, TdispMessageHeader, TDISP_ERROR_INVALID_INTERFACE_STATE,
+    TDISP_ERROR_UNSPECIFIED,
 };
 
 pub(crate) async fn handle<D, S, Alloc>(
@@ -21,9 +21,11 @@ where
     S: AsRef<[TdispSlot]>,
     Alloc: SpdmPalAlloc,
 {
-    let Some(interface_state) = tdisp.state.interface_state(req_hdr.interface_id) else {
-        return Ok(TdispHandlerResult::Error(TDISP_ERROR_INVALID_INTERFACE, 0));
-    };
+    let interface_state =
+        match tdisp.check_state(req_hdr.interface_id, TdispCommand::StartInterfaceRequest) {
+            Ok(state) => state,
+            Err(rejected) => return Ok(rejected),
+        };
     let Some(expected_nonce) = interface_state.start_interface_nonce else {
         return Ok(TdispHandlerResult::Error(
             TDISP_ERROR_INVALID_INTERFACE_STATE,
@@ -42,7 +44,7 @@ where
         .await
     {
         Ok(0) => {
-            tdisp.state.set_nonce(req_hdr.interface_id, None);
+            tdisp.state.start_accepted(req_hdr.interface_id);
             Ok(TdispHandlerResult::Response(0))
         }
         Ok(e) => Ok(TdispHandlerResult::Error(tdisp_error_code(e), 0)),
